@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import json
+import logging
 import threading
 from datetime import datetime
 from dotenv import load_dotenv
@@ -15,6 +16,8 @@ from flask import Flask, jsonify, redirect, request
 from flask_cors import CORS
 from llm_service import generate_combination
 from models import Material
+import canvas
+import sessions
 
 app = Flask(__name__)
 CORS(app, 
@@ -24,8 +27,9 @@ CORS(app,
      supports_credentials=True,
      max_age=3600)
 
-# Database setup
-DB_PATH = os.path.join(os.path.dirname(__file__), 'global.db')
+# Database setup. INFINITECATS_DB (or --db on the command line) points the server at a
+# different file, e.g. a scratch database for development.
+DB_PATH = os.environ.get('INFINITECATS_DB') or os.path.join(os.path.dirname(__file__), 'global.db')
 embedding_model = None  # Will be loaded lazily
 
 def get_db():
@@ -98,6 +102,9 @@ def init_db():
             )
     
     conn.commit()
+
+    # Study sessions (shared pools, goal words, agents); also adds the session columns to combinations
+    sessions.init_tables(conn)
     conn.close()
 
 def get_embedding_model():
@@ -166,13 +173,14 @@ def cache_combination(first_word: str, second_word: str, result: str, emoji: str
     conn.commit()
     conn.close()
 
-def log_combination(first_word: str, second_word: str, result_name: str, result_emoji: str, username: str, per_user_rank: int, is_discovery: bool):
-    """Log a combination event to the database"""
+def log_combination(first_word: str, second_word: str, result_name: str, result_emoji: str, username: str, per_user_rank: int, is_discovery: bool,
+                    session_code: str = None, actor_type: str = None):
+    """Log a combination event to the database. session_code/actor_type are only set for study sessions."""
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute(
-        'INSERT INTO combinations (firstWord, secondWord, resultName, resultEmoji, username, timestamp, perUserRank, isDiscovery) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        (first_word, second_word, result_name, result_emoji, username, datetime.now().isoformat(), per_user_rank, is_discovery)
+        'INSERT INTO combinations (firstWord, secondWord, resultName, resultEmoji, username, timestamp, perUserRank, isDiscovery, sessionCode, actorType) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (first_word, second_word, result_name, result_emoji, username, datetime.now().isoformat(), per_user_rank, is_discovery, session_code, actor_type)
     )
     conn.commit()
     conn.close()
@@ -202,18 +210,27 @@ def add_material(name: str, emoji: str, discoverer: str):
     conn.close()
     return True
 
-def get_per_user_rank(first_word: str, second_word: str, username: str) -> int:
-    """Calculate per-user rank based on parent materials for a specific user"""
+def get_per_user_rank(first_word: str, second_word: str, username: str, session_code: str = None) -> int:
+    """
+    Calculate per-user rank based on parent materials for a specific user.
+    In a study session the parents are looked up across the whole session, because with a
+    shared word pool a parent may have been made by a teammate.
+    """
     conn = get_db()
     cursor = conn.cursor()
+
+    if session_code:
+        scope_sql, scope_value = 'sessionCode = ?', session_code
+    else:
+        scope_sql, scope_value = 'username = ?', username
     
     # Get min rank of the two parent words for this user (default to 0 for base elements)
     # Use COLLATE NOCASE for case-insensitive matching to handle materials with spaces and different casing
-    cursor.execute('SELECT MIN(perUserRank) as min_rank FROM combinations WHERE resultName = ? COLLATE NOCASE AND username = ?', (first_word, username))
+    cursor.execute(f'SELECT MIN(perUserRank) as min_rank FROM combinations WHERE resultName = ? COLLATE NOCASE AND {scope_sql}', (first_word, scope_value))
     first_rank_result = cursor.fetchone()
     first_rank = first_rank_result['min_rank'] if first_rank_result['min_rank'] is not None else 0
     
-    cursor.execute('SELECT MIN(perUserRank) as min_rank FROM combinations WHERE resultName = ? COLLATE NOCASE AND username = ?', (second_word, username))
+    cursor.execute(f'SELECT MIN(perUserRank) as min_rank FROM combinations WHERE resultName = ? COLLATE NOCASE AND {scope_sql}', (second_word, scope_value))
     second_rank_result = cursor.fetchone()
     second_rank = second_rank_result['min_rank'] if second_rank_result['min_rank'] is not None else 0
     
@@ -355,7 +372,30 @@ def _background_add_material_and_log(first_word: str, second_word: str, result_n
     except Exception as e:
         print(f"Error in background task: {e}")
 
-def craft_new_word(first_word: str, second_word: str, username: str = None) -> dict:
+def _background_add_material(result_name: str, result_emoji: str, username: str):
+    """Background task: generate the embedding and add the material"""
+    try:
+        add_material(result_name, result_emoji, username)
+    except Exception as e:
+        print(f"Error in background task: {e}")
+
+# One lock per unordered pair, so two session members combining the same new pair at the
+# same moment make one LLM call and get the same result.
+_pair_locks: dict = {}
+_pair_locks_guard = threading.Lock()
+
+def _pair_lock(first_word: str, second_word: str) -> threading.Lock:
+    key = tuple(sorted((first_word.lower(), second_word.lower())))
+    with _pair_locks_guard:
+        return _pair_locks.setdefault(key, threading.Lock())
+
+def normalize_input_word(word: str) -> str:
+    """How combine inputs are written to the log and looked up in the cache: lowercase, first letter capitalized."""
+    word = word.strip().lower()
+    return word[0].upper() + word[1:] if word else ''
+
+def craft_new_word(first_word: str, second_word: str, username: str = None,
+                   session_code: str = None, actor_type: str = None) -> dict:
     """
     Craft a new word by combining two words.
     Checks cache first, then generates using LLM if not cached.
@@ -364,12 +404,33 @@ def craft_new_word(first_word: str, second_word: str, username: str = None) -> d
     If username is provided, spawns background task to log to database.
     If username is None, just returns LLM result without any database logging.
     isDiscovery = true only if this material has never been discovered by anyone.
+
+    In a study session (session_code set) the combination is logged before returning, under a
+    per-pair lock, so teammates who combine the same pair next always hit the cache.
     """
+    if session_code:
+        with _pair_lock(first_word, second_word):
+            return _craft_new_word(first_word, second_word, username, session_code, actor_type)
+    return _craft_new_word(first_word, second_word, username)
+
+def _log_now(first_word: str, second_word: str, result_name: str, result_emoji: str, username: str,
+             is_discovery: bool, session_code: str, actor_type: str):
+    """Session path: write the combination log synchronously; only the embedding runs in the background."""
+    per_user_rank = get_per_user_rank(first_word, second_word, username, session_code)
+    log_combination(first_word, second_word, result_name, result_emoji, username, per_user_rank, is_discovery,
+                    session_code, actor_type)
+    if is_discovery:
+        threading.Thread(target=_background_add_material, args=(result_name, result_emoji, username), daemon=True).start()
+
+def _craft_new_word(first_word: str, second_word: str, username: str = None,
+                    session_code: str = None, actor_type: str = None) -> dict:
     # Check cache
     cached = get_cached_combination(first_word, second_word)
     if cached:
+        if session_code:
+            _log_now(first_word, second_word, cached['result'], cached['emoji'], username, False, session_code, actor_type)
         # Spawn background task to log only if username is provided
-        if username:
+        elif username:
             thread = threading.Thread(
                 target=_background_add_material_and_log,
                 args=(first_word, second_word, cached['result'], cached['emoji'], username, False),
@@ -400,8 +461,10 @@ def craft_new_word(first_word: str, second_word: str, username: str = None) -> d
                     result_emoji = existing['emoji']
             conn.close()
         
+        if session_code:
+            _log_now(first_word, second_word, result_name, result_emoji, username, is_discovery, session_code, actor_type)
         # Spawn background task for embedding generation and logging only if username is provided
-        if username:
+        elif username:
             thread = threading.Thread(
                 target=_background_add_material_and_log,
                 args=(first_word, second_word, result_name, result_emoji, username, is_discovery),
@@ -544,16 +607,12 @@ def combine_custom_words():
     if not data or 'first' not in data or 'second' not in data:
         return jsonify({'error': 'Missing first or second word'}), 400
     
-    first_word = data['first'].strip().lower()
-    second_word = data['second'].strip().lower()
+    first_word = normalize_input_word(data['first'])
+    second_word = normalize_input_word(data['second'])
     username = data.get('username')  # None if not provided
     
     if not first_word or not second_word:
         return jsonify({'error': 'Words cannot be empty'}), 400
-    
-    # Capitalize first letter
-    first_word = first_word[0].upper() + first_word[1:] if first_word else ''
-    second_word = second_word[0].upper() + second_word[1:] if second_word else ''
     
     result = craft_new_word(first_word, second_word, username)
     return jsonify(result)
@@ -724,7 +783,36 @@ def get_community_embedding_stats():
     
     return jsonify({'stats': stats, 'avgInterCommunityDistance': avg_inter_community_dist})
 
+def _session_craft(first_word: str, second_word: str, username: str = None,
+                   session_code: str = None, actor_type: str = None) -> dict:
+    """Combine for study sessions: same input normalization, cache and LLM as the free-play endpoint."""
+    return craft_new_word(normalize_input_word(first_word), normalize_input_word(second_word),
+                          username, session_code, actor_type)
+
+# Session routes (/api/session/*) for humans and the agent API (/api/agent/*)
+sessions.register_session_routes(
+    app, get_db, _session_craft,
+    agent_combines_per_minute=int(os.environ.get('AGENT_COMBINES_PER_MINUTE', '120'))
+)
+# Shared 2D scratch area (/api/session/<code>/canvas)
+canvas.register_canvas_routes(app, get_db, _session_craft)
+
+class _HidePolling(logging.Filter):
+    """Clients poll the shared canvas several times a second; keep successful polls out of the dev log."""
+    def filter(self, record):
+        message = record.getMessage()
+        return not ('"GET /api/session/' in message and '/canvas?' in message and '" 200 ' in message)
+
+logging.getLogger('werkzeug').addFilter(_HidePolling())
+
 if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='InfiniteCATs backend')
+    parser.add_argument('--db', help='SQLite database file (default: global.db next to app.py, or INFINITECATS_DB)')
+    parser.add_argument('--port', type=int, default=int(os.environ.get('PORT', '3000')))
+    args = parser.parse_args()
+    if args.db:
+        DB_PATH = os.path.abspath(args.db)
     init_db()
     # Localhost only: nginx is the public entry point. Debug mode comes from FLASK_DEBUG.
-    app.run(host='127.0.0.1', port=3000)
+    app.run(host='127.0.0.1', port=args.port)

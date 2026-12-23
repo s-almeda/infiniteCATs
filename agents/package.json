@@ -1,0 +1,14 @@
+{
+  "name": "infinitecats-agents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLM agents that play InfiniteCATs through the agent API. Runs locally (cli.js) or as a Vercel function (api/run.js).",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "agent": "node cli.js",
+    "test": "node --test test/"
+  }
+}

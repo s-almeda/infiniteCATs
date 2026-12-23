@@ -9,5 +9,9 @@ export const useUserStore = defineStore('user', () => {
   // Boolean to check if user exists
   const isLoggedIn = computed(() => username.value !== null && username.value !== '')
 
-  return { username, isLoggedIn }
+  // Study session code from ?session=code. A session needs a participant ID too.
+  const sessionCode = ref<string | null>(urlParams.get('session') || null)
+  const hasSessionLink = computed(() => isLoggedIn.value && sessionCode.value !== null)
+
+  return { username, isLoggedIn, sessionCode, hasSessionLink }
 })

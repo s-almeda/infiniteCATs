@@ -3,7 +3,8 @@ import { fileURLToPath, URL } from 'node:url'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-const backend = 'http://localhost:3000'
+// BACKEND_URL points the dev server at a backend on another port
+const backend = process.env.BACKEND_URL ?? 'http://localhost:3000'
 
 // https://vitejs.dev/config/
 export default defineConfig({

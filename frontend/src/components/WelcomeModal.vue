@@ -6,7 +6,11 @@ import { storeToRefs } from 'pinia'
 const userStore = useUserStore()
 const { username, isLoggedIn } = storeToRefs(userStore)
 
+const { sessionCode: currentSession } = storeToRefs(userStore)
+
 const participantId = ref('')
+// Optional study session code; prefilled when the link already carries ?session=
+const sessionCode = ref(new URLSearchParams(window.location.search).get('session') ?? '')
 const isDismissed = ref(false)
 const showGraph = ref(false)
 const canStartWithId = computed(() => participantId.value.trim().length > 0)
@@ -15,7 +19,9 @@ const startWithId = () => {
   if (canStartWithId.value) {
     isDismissed.value = true
     const graphParam = showGraph.value ? '&graph=true' : ''
-    window.location.href = `?user=${encodeURIComponent(participantId.value)}${graphParam}`
+    const session = sessionCode.value.trim()
+    const sessionParam = session ? `&session=${encodeURIComponent(session)}` : ''
+    window.location.href = `?user=${encodeURIComponent(participantId.value.trim())}${sessionParam}${graphParam}`
   }
 }
 
@@ -65,6 +71,16 @@ const dismissModal = () => {
           class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
 
+        <label class="block">
+          <span class="text-sm text-gray-600">Session code (only if you were given one)</span>
+          <input
+            v-model="sessionCode"
+            type="text"
+            placeholder="Session code (optional)"
+            class="mt-1 w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </label>
+
         <label class="flex items-center gap-2 cursor-pointer select-none">
           <input type="checkbox" v-model="showGraph" class="w-4 h-4" />
           <span>I am at C&C'26, please show me my graph!</span>
@@ -104,6 +120,9 @@ const dismissModal = () => {
   <div v-else-if="!isDismissed && isLoggedIn" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
     <div class="bg-white rounded-lg p-8 max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto">
       <h1 class="text-3xl font-bold mb-4">welcome, <span class="text-lime-600 italic">{{ username }}</span><em>!</em></h1>
+      <p v-if="currentSession" class="mb-4 text-gray-700">
+        You are joining session <strong class="text-lime-700">{{ currentSession }}</strong>.
+      </p>
       
       <div class="space-y-4 text-gray-700 mb-6">
         <p>

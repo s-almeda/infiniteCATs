@@ -1,4 +1,4 @@
-import {ref} from 'vue'
+import {ref, type Ref} from 'vue'
 import {defineStore} from 'pinia'
 import {useLocalStorage} from "@vueuse/core";
 import {useUserStore} from './useUserStore';
@@ -8,7 +8,17 @@ export interface ResourceStoreEntry {
     title: string
     emoji: string
     isNewDiscovery?: boolean
+    // Study sessions: who made the word first, and a short-lived "just arrived from a teammate" flag
+    foundBy?: string | null
+    isFromTeammate?: boolean
 }
+
+const BASE_RESOURCES: ResourceStoreEntry[] = [
+    {title: 'Fire', emoji: '🔥'},
+    {title: 'Water', emoji: '💧'},
+    {title: 'Earth', emoji: '🌍'},
+    {title: 'Air', emoji: '💨'},
+]
 
 export const useResourcesStore = defineStore('resources', () => {
     const userStore = useUserStore();
@@ -19,13 +29,11 @@ export const useResourcesStore = defineStore('resources', () => {
         return `opencraft/resources/${username}`;
     };
     
-    const resources =
-            useLocalStorage<ResourceStoreEntry[]>(getStorageKey(), [
-                {title: 'Fire', emoji: '🔥'},
-                {title: 'Water', emoji: '💧'},
-                {title: 'Earth', emoji: '🌍'},
-                {title: 'Air', emoji: '💨'},
-            ]);
+    // In a study session the server owns the inventory (it may be shared with teammates),
+    // so nothing is kept in localStorage; the session store fills this list.
+    const resources: Ref<ResourceStoreEntry[]> = userStore.hasSessionLink
+            ? ref(BASE_RESOURCES.map(r => ({...r})))
+            : useLocalStorage<ResourceStoreEntry[]>(getStorageKey(), BASE_RESOURCES.map(r => ({...r})));
     
     const combinationCount = ref(0);
     

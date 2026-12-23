@@ -10,47 +10,64 @@
 -->
 
 <script lang="ts" setup>
-import {useDrop, type XYCoord} from 'vue3-dnd'
+import {useDragLayer, useDrop, type XYCoord} from 'vue3-dnd'
 import {ItemTypes} from './ItemTypes'
 import Box from './Box.vue'
 import type {DragItem} from './interfaces'
-import {ref} from 'vue'
+import {ref, watch} from 'vue'
 import ItemCard from "@/components/ItemCard.vue";
 import AvailableResources from "@/components/AvailableResources.vue";
+import SessionChat from "@/components/SessionChat.vue";
 import {useBoxesStore} from "@/stores/useBoxesStore";
+import {useCanvasStore} from "@/stores/useCanvasStore";
+import {useSessionStore} from "@/stores/useSessionStore";
+import {computed} from 'vue'
 
 const store = useBoxesStore()
 const { boxes, pan } = store
-const moveBox = (id: string | null, left: number, top: number, title?: string, emoji?: string) => {
-  if (id) {
-    Object.assign(boxes[id], {left, top})
-  } else {
-    const key = Math.random().toString(36).substring(7);
-    boxes[key] = {top, left, title: title || '', emoji: emoji || ''}
+
+// Study sessions with chat get a chat panel under the resources
+const sessionStore = useSessionStore()
+const showChat = computed(() => sessionStore.session?.chatEnabled === true)
+const canvasStore = useCanvasStore()
+
+// On a shared canvas, teammates see a card move while it is being dragged
+const dragLayer = useDragLayer(monitor => ({
+  item: monitor.isDragging() ? monitor.getItem() as DragItem | null : null,
+  offset: monitor.getDifferenceFromInitialOffset() as XYCoord | null,
+}))
+watch(() => ({item: dragLayer.value.item, offset: dragLayer.value.offset}), ({item, offset}) => {
+  if (!canvasStore.shared) return
+  if (!item) {
+    canvasStore.endDrag()
+  } else if (item.id && item.left !== null && item.top !== null && offset) {
+    canvasStore.dragBox(item.id, Math.round(item.left + offset.x), Math.round(item.top + offset.y))
   }
-}
+})
 
 const canvasElement = ref<HTMLElement | null>(null)
 
 const [, drop] = useDrop(() => ({
   accept: ItemTypes.BOX,
   drop(item: DragItem, monitor) {
+    // Dropped on a card: that card merges the two, nothing to place here
+    if (monitor.didDrop()) return undefined
     if (item.id && item.left !== null && item.top !== null) {
       const delta = monitor.getDifferenceFromInitialOffset() as XYCoord
-      if(delta && delta.x && delta.y){
+      if(delta){
         const left = Math.round((item.left) + delta.x)
         const top = Math.round((item.top) + delta.y )
-        moveBox(item.id, left, top)
+        canvasStore.moveBox(item.id, left, top)
       }
     } else {
       const delta = monitor.getClientOffset() as XYCoord
       // current mouse position relative to drop
       const canvasCoords = canvasElement.value?.getBoundingClientRect()
-      if(delta && delta.x && delta.y && canvasCoords){
+      if(delta && canvasCoords){
         // subtract the pan offset so the box lands where it was dropped
         const left = Math.round(delta.x - canvasCoords.left - pan.x - 40)
         const top = Math.round(delta.y - canvasCoords.top - pan.y - 15)
-        moveBox(null, left, top, item.title, item.emoji)
+        canvasStore.addBox({left, top, title: item.title, emoji: item.emoji})
       }
     }
     return undefined
@@ -117,15 +134,23 @@ const onCanvasPointerEnd = (e: PointerEvent) => {
                 :left="value.left"
                 :top="value.top"
                 :loading="value.loading"
+                :held-by="value.heldBy"
+                :glide="value.remote"
             >
               <ItemCard size="large" :id="String(key)" :title="value.title" :emoji="value.emoji"/>
             </Box>
           </div>
         </div>
       </div>
-      <div class="w-full md:w-1/4 bg-white shadow px-4 py-3 border-gray-200 border rounded-lg md:overflow-y-scroll md:max-h-[80vh]">
-        <h2 class="font-semibold">Resources</h2>
-        <AvailableResources></AvailableResources>
+      <div class="w-full md:w-1/4 flex flex-col gap-3">
+        <div
+            class="bg-white shadow px-4 py-3 border-gray-200 border rounded-lg md:overflow-y-scroll"
+            :class="showChat ? 'md:max-h-[42vh]' : 'md:max-h-[80vh]'"
+        >
+          <h2 class="font-semibold">Resources</h2>
+          <AvailableResources></AvailableResources>
+        </div>
+        <SessionChat v-if="showChat"></SessionChat>
       </div>
     </main>
 

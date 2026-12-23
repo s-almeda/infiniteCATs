@@ -16,6 +16,9 @@ const props = defineProps<{
   emoji: string
   title: string
   isNewDiscovery?: boolean
+  // Study sessions: who made the word first, and whether it just arrived from a teammate
+  foundBy?: string | null
+  isFromTeammate?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -72,7 +75,8 @@ const handleClick = () => {
 <template>
   <div
       class="inline-block cursor-pointer rounded-lg select-none touch-manipulation"
-      :class="{'ring-2 ring-orange-300': isNewDiscovery, 'scale-110 ring-2 ring-lime-400': holdReady}"
+      :class="{'ring-2 ring-orange-300': isNewDiscovery && !isFromTeammate, 'ring-2 ring-sky-400': isFromTeammate, 'scale-110 ring-2 ring-lime-400': holdReady}"
+      :title="foundBy ? `Found by ${foundBy}` : undefined"
       :ref="drag"
       role="Box"
       data-testid="box"

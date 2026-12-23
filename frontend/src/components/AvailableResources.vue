@@ -10,13 +10,14 @@
 import Resource from "@/components/Resource.vue";
 import {useResourcesStore} from "@/stores/useResourcesStore";
 import {useBoxesStore} from "@/stores/useBoxesStore";
+import {useCanvasStore} from "@/stores/useCanvasStore";
 import {storeToRefs} from "pinia";
 import {computed, ref} from "vue";
 
 const resourceStore = useResourcesStore()
 const boxStore = useBoxesStore()
 const {resources} = storeToRefs(resourceStore)
-const {boxes} = storeToRefs(boxStore)
+const canvasStore = useCanvasStore()
 
 const searchTerm = ref('')
 
@@ -46,8 +47,7 @@ const handleResourceClick = (title: string, emoji: string) => {
   const finalY = Math.round(centerY + randomOffsetY)
 
   // Add to canvas
-  const key = Math.random().toString(36).substring(7)
-  boxes.value[key] = {top: finalY, left: finalX, title, emoji}
+  canvasStore.addBox({top: finalY, left: finalX, title, emoji})
 }
 </script>
 
@@ -63,6 +63,8 @@ const handleResourceClick = (title: string, emoji: string) => {
         :title="resource.title"
         :emoji="resource.emoji"
         :isNewDiscovery="resource.isNewDiscovery"
+        :foundBy="resource.foundBy"
+        :isFromTeammate="resource.isFromTeammate"
         @click="handleResourceClick(resource.title, resource.emoji)"
       ></Resource>
     </div>

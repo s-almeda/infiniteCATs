@@ -7,6 +7,8 @@ import axios from "axios";
 import {API_BASE} from "@/api";
 import {useResourcesStore} from "@/stores/useResourcesStore";
 import {useUserStore} from "@/stores/useUserStore";
+import {useSessionStore} from "@/stores/useSessionStore";
+import {useCanvasStore} from "@/stores/useCanvasStore";
 import {storeToRefs} from "pinia";
 import {twMerge} from "tailwind-merge";
 
@@ -22,15 +24,23 @@ const {removeBox, addBox} = store
 const {resources} = storeToRefs(useResourcesStore())
 const {addResource, triggerCombinationEvent} = useResourcesStore()
 const {username, isLoggedIn} = storeToRefs(useUserStore())
+const sessionStore = useSessionStore()
+const canvasStore = useCanvasStore()
 
 const duplicateCard = () => {
   const random = Math.random() * 40 - 20 // random offset 
-  addBox({
+  canvasStore.addBox({
     title: props.title,
     emoji: props.emoji,
-    left: store.boxes[props.id].left + 30 + random,
-    top: store.boxes[props.id].top + 30 + random
+    left: Math.round(store.boxes[props.id].left + 30 + random),
+    top: Math.round(store.boxes[props.id].top + 30 + random)
   })
+}
+
+const addToResources = (title: string, emoji: string, isDiscovery: boolean) => {
+  if(!resources.value.find((resource: { title: string; }) => resource.title === title)){
+    addResource({title, emoji, isNewDiscovery: isDiscovery})
+  }
 }
 
 const [collectedProps, drop] = useDrop<DragItem, void, { isOver: boolean }>(() => ({
@@ -43,6 +53,18 @@ const [collectedProps, drop] = useDrop<DragItem, void, { isOver: boolean }>(() =
     if (item.id !== props.id) {
       const droppedId = item?.id;
       const secondTitle = store.boxes[droppedId]?.title ?? item?.title
+      // On a shared canvas, a teammate may have used either card during the drag
+      if (!store.boxes[props.id] || !secondTitle) return
+
+      if (canvasStore.shared) {
+        // The server merges the cards, so two players cannot use the same one
+        canvasStore.merge(props.id, droppedId ?? null, secondTitle).then(data => {
+          addToResources(data.result, data.emoji, data.isDiscovery)
+          triggerCombinationEvent()
+        }).catch(error => console.error('Merge failed:', error))
+        return
+      }
+
       if(droppedId){
         removeBox(droppedId);
       }
@@ -51,16 +73,23 @@ const [collectedProps, drop] = useDrop<DragItem, void, { isOver: boolean }>(() =
       let resultEmoji = store.boxes[props.id].emoji
       let isDiscovery = false
 
-      // Merge items: call backend and update state with result
-      axios.post(`${API_BASE}/`, {
-        first: store.boxes[props.id].title,
-        second: secondTitle,
-        username: isLoggedIn.value ? username.value : null
-        }).then(response => {
-          console.log('Sending to backend:', { first: store.boxes[props.id].title, second: secondTitle });
-          resultAnswer = response.data.result !== '' ? response.data.result : store.boxes[props.id].title
-          resultEmoji = response.data.emoji !== '' ? response.data.emoji : store.boxes[props.id].emoji
-          isDiscovery = response.data.isDiscovery || false
+      // Merge items: call backend and update state with result.
+      // In a study session the merge goes through the session, which checks the
+      // shared inventory and goal words; otherwise it is the free-play endpoint.
+      const firstTitle = store.boxes[props.id].title
+      const request: Promise<{result: string, emoji: string, isDiscovery?: boolean}> = sessionStore.active
+        ? sessionStore.combine(firstTitle, secondTitle)
+        : axios.post(`${API_BASE}/`, {
+            first: firstTitle,
+            second: secondTitle,
+            username: isLoggedIn.value ? username.value : null
+          }).then(response => response.data)
+
+      request.then(data => {
+          console.log('Sending to backend:', { first: firstTitle, second: secondTitle });
+          resultAnswer = data.result !== '' ? data.result : store.boxes[props.id].title
+          resultEmoji = data.emoji !== '' ? data.emoji : store.boxes[props.id].emoji
+          isDiscovery = data.isDiscovery || false
 
         addBox({
           title: resultAnswer,
@@ -69,19 +98,17 @@ const [collectedProps, drop] = useDrop<DragItem, void, { isOver: boolean }>(() =
           top: store.boxes[props.id].top
         })
         
-        if(!resources.value.find((resource: { title: string; }) => resource.title === resultAnswer)){
-          addResource({
-            title: resultAnswer,
-            emoji: resultEmoji,
-            isNewDiscovery: isDiscovery
-          })
-        }
+        addToResources(resultAnswer, resultEmoji, isDiscovery)
         removeBox(props.id);
         
         // Trigger graph update after combination
         triggerCombinationEvent();
       }).catch(error => {
         console.error('Error calling backend:', error)
+        // Give the card back instead of leaving it stuck on "Loading"
+        if (store.boxes[props.id]) {
+          store.boxes[props.id].loading = false
+        }
       })
     }
   },

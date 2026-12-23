@@ -8,6 +8,10 @@ export interface BoxStoreEntry {
     title: string
     emoji: string
     loading?: boolean
+    // Shared canvas only: the teammate who is dragging this card right now, and whether its
+    // last move came from someone else (then the card glides to its new place)
+    heldBy?: string | null
+    remote?: boolean
 }
 
 export const useBoxesStore = defineStore('counter', () => {
