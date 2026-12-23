@@ -2,6 +2,7 @@ Flask==3.0.0
 Flask-CORS==4.0.0
 python-dotenv==1.0.0
 cerebras-cloud-sdk==1.59.0
+httpx>=0.27
 pydantic==2.12.5
 sqlite-vec==0.1.5
 sentence-transformers==3.0.1

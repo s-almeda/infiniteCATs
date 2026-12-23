@@ -1,4 +1,8 @@
-# InfiniteCATs agents
+# InfiniteCATs agents that run outside the backend
+
+**You probably don't need this folder.** The backend runs agents itself: create a session with
+`--agents bot1` (see "Study sessions" in the [main README](../README.md)). Use this for agents you want to
+run or change separately, for example to try a different strategy.
 
 LLM agents that play InfiniteCATs as members of a study session. An agent uses the same game as the
 human players: its combinations are logged, its words go into the session's word pool, and it reads and
@@ -13,7 +17,7 @@ Plain JavaScript, no dependencies, Node 18 or newer.
    ```bash
    cd server
    python manage_sessions.py --db dev.db create demo --collab shared_pool_chat --goals "Steam,Volcano"
-   python manage_sessions.py --db dev.db add-agent demo bot1
+   python manage_sessions.py --db dev.db add-agent demo bot1 --external
    ```
 3. Connect the agent. It waits until a player gives it a goal in the game or writes in the chat. Ctrl+C stops it.
    ```bash

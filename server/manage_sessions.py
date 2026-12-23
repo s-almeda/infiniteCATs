@@ -3,7 +3,9 @@ Create and inspect study sessions from the command line.
 
     python manage_sessions.py create pilot1 --collab shared_pool_chat --goals "Dragon,Volcano"
     python manage_sessions.py create pilot2 --collab shared_pool --shared-canvas
-    python manage_sessions.py add-agent pilot1 bot1      # prints the agent's API token (shown once)
+    python manage_sessions.py create pilot3 --collab shared_pool_chat --agents "bot1,bot2"
+    python manage_sessions.py add-agent pilot1 bot1      # the backend runs it, nothing else to start
+    python manage_sessions.py add-agent pilot1 mybot --external   # run it yourself: prints an API token once
     python manage_sessions.py list
     python manage_sessions.py show pilot1
 
@@ -35,7 +37,11 @@ def main(argv=None) -> int:
     create.add_argument('--shared-canvas', action='store_true',
                         help='everyone shares the same 2D scratch area (needs a shared-pool mode)')
 
-    agent = sub.add_parser('add-agent', help='add an agent to a session and print its API token')
+    create.add_argument('--agents', default='', help='comma-separated names of agents to add, e.g. "bot1,bot2"')
+
+    agent = sub.add_parser('add-agent', help='add an agent to a session')
+    agent.add_argument('--external', action='store_true',
+                       help='the agent runs outside the backend and uses the agent API; prints its token')
     agent.add_argument('code')
     agent.add_argument('name', help="the agent's participant name, e.g. bot1")
 
@@ -53,12 +59,18 @@ def main(argv=None) -> int:
             s = sessions.create_session(conn, args.code, args.collab, goals, args.shared_canvas)
             print(f"Created session '{s['code']}' (collab: {s['collab_mode']}, goals: {', '.join(s['goal_words']) or 'none'}, "
                   f"shared canvas: {'yes' if s['shared_canvas'] else 'no'})")
+            for name in [a.strip() for a in args.agents.split(',') if a.strip()]:
+                sessions.add_agent(conn, args.code, name, hosted=True)
+                print(f"Added agent '{name}'")
             print(f"Join link: ?user=<participant>&session={s['code']}")
         elif args.command == 'add-agent':
-            token = sessions.add_agent(conn, args.code, args.name)
+            token = sessions.add_agent(conn, args.code, args.name, hosted=not args.external)
             print(f"Added agent '{args.name}' to session '{args.code}'.")
-            print('API token (shown only once, store it now):')
-            print(token)
+            if token:
+                print('API token (shown only once, store it now):')
+                print(token)
+            else:
+                print('The backend runs it: players can give it a goal in the game.')
         elif args.command == 'list':
             rows = sessions.list_sessions(conn)
             if not rows:
@@ -80,6 +92,11 @@ def main(argv=None) -> int:
                       f"goals found: {len(found)}/{len(progress)} {', '.join(found)}")
                 if m.get('agent'):
                     a = m['agent']
+                    turns, tokens_in, tokens_out = conn.execute(
+                        'SELECT COUNT(completion_tokens), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0) '
+                        'FROM session_agent_turns WHERE session_code = ? AND participant = ?', (s['code'], m['participant'])).fetchone()
+                    if turns:
+                        print(f"  {'':20s} {turns} model turns, {tokens_in:,} tokens in, {tokens_out:,} out")
                     print(f"  {'':20s} {a['state']}" + (f", goal from {a['goalBy']}: {a['goal']}" if a['goal'] else ''))
             n_msgs = conn.execute('SELECT COUNT(*) FROM session_messages WHERE session_code = ?', (s['code'],)).fetchone()[0]
             print(f"Messages: {n_msgs}")

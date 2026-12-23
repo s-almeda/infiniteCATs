@@ -16,8 +16,10 @@ from flask import Flask, jsonify, redirect, request
 from flask_cors import CORS
 from llm_service import generate_combination
 from models import Material
+import session_page
 import canvas
 import sessions
+from agent_runner import AgentRunner
 
 app = Flask(__name__)
 CORS(app, 
@@ -31,6 +33,7 @@ CORS(app,
 # different file, e.g. a scratch database for development.
 DB_PATH = os.environ.get('INFINITECATS_DB') or os.path.join(os.path.dirname(__file__), 'global.db')
 embedding_model = None  # Will be loaded lazily
+_embedding_model_lock = threading.Lock()
 
 def get_db():
     """Get database connection with sqlite-vec support"""
@@ -110,8 +113,10 @@ def init_db():
 def get_embedding_model():
     """Lazy load the embedding model"""
     global embedding_model
-    if embedding_model is None:
-        embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+    # Two threads must not load it at the same time: one of them would fail and lose its embedding
+    with _embedding_model_lock:
+        if embedding_model is None:
+            embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
     return embedding_model
 
 def generate_embedding(text: str):
@@ -789,13 +794,20 @@ def _session_craft(first_word: str, second_word: str, username: str = None,
     return craft_new_word(normalize_input_word(first_word), normalize_input_word(second_word),
                           username, session_code, actor_type)
 
+# Agents that the backend runs itself. AGENT_MODEL, AGENT_LLM_BASE_URL and AGENT_LLM_API_KEY choose their
+# model; the default is the game's own. AGENT_MAX_TURNS limits how long they work on one goal.
+agent_runner = AgentRunner(get_db, _session_craft, max_turns=int(os.environ.get('AGENT_MAX_TURNS', '30')))
+
 # Session routes (/api/session/*) for humans and the agent API (/api/agent/*)
 sessions.register_session_routes(
     app, get_db, _session_craft,
-    agent_combines_per_minute=int(os.environ.get('AGENT_COMBINES_PER_MINUTE', '120'))
+    agent_combines_per_minute=int(os.environ.get('AGENT_COMBINES_PER_MINUTE', '120')),
+    runner=agent_runner
 )
 # Shared 2D scratch area (/api/session/<code>/canvas)
 canvas.register_canvas_routes(app, get_db, _session_craft)
+# Quick session making page (/api/sessions), off unless SESSION_PAGE_PWD is set
+session_page.register_session_page_routes(app, get_db)
 
 class _HidePolling(logging.Filter):
     """Clients poll the shared canvas several times a second; keep successful polls out of the dev log."""
@@ -814,5 +826,10 @@ if __name__ == '__main__':
     if args.db:
         DB_PATH = os.path.abspath(args.db)
     init_db()
+    # Continue agents that were working when the backend stopped. In debug mode Flask runs this file
+    # twice, and only the second process (WERKZEUG_RUN_MAIN) serves requests.
+    debug = os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes', 'on')
+    if not debug or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+        agent_runner.resume()
     # Localhost only: nginx is the public entry point. Debug mode comes from FLASK_DEBUG.
     app.run(host='127.0.0.1', port=args.port)

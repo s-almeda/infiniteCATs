@@ -23,6 +23,7 @@ const stateLabel = computed(() => {
   switch (status.value?.state) {
     case 'working': return {text: 'working', dot: 'bg-lime-500 animate-pulse'}
     case 'idle': return {text: 'waiting for a goal', dot: 'bg-amber-400'}
+    case 'error': return {text: 'ran into a problem, try setting the goal again', dot: 'bg-red-500'}
     default: return {text: 'not connected', dot: 'bg-gray-300'}
   }
 })

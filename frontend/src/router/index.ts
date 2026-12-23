@@ -16,6 +16,12 @@ const router = createRouter({
       // this generates a separate chunk (About.[hash].js) for this route
       // which is lazy-loaded when the route is visited.
       component: () => import('../views/AboutView.vue')
+    },
+    {
+      // Quick session making page. Not linked from the navigation; needs the backend's SESSION_PAGE_PWD
+      path: '/sessions',
+      name: 'sessions',
+      component: () => import('../views/SessionsView.vue')
     }
   ]
 })

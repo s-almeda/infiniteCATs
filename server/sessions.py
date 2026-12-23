@@ -11,7 +11,8 @@ A session groups participants (humans and LLM agents) under one configuration:
     needs one of the shared-pool modes
 
 In the shared-pool modes, players can also give an agent a goal in plain language
-(set_instruction). The agent's runner picks it up through sync_agent.
+(set_instruction). Agents that the backend runs itself (hosted, see agent_runner.py) start on it
+right away; agents running elsewhere pick it up through the agent API (sync_agent).
 
 Everything here is opt-in. Free play (no session) never touches these tables.
 
@@ -39,7 +40,7 @@ MAX_RANDOM_COMBOS = 20
 MAX_MESSAGE_LENGTH = 2000
 MAX_INSTRUCTION_LENGTH = 500
 AGENT_STATES = ('idle', 'working', 'offline')
-# An agent that has not synced for this long is shown as offline. One model turn can take
+# An outside agent that has not synced for this long is shown as offline. One model turn can take
 # a while (slow model, retries), so this is much longer than the runner's polling interval.
 AGENT_OFFLINE_AFTER_S = 45
 MAX_NAME_LENGTH = 64
@@ -164,7 +165,25 @@ def init_tables(conn):
         'agent_state': 'TEXT',
         'last_seen': 'REAL',                                # epoch seconds of the last sync
         'chat_cursor': 'INTEGER NOT NULL DEFAULT 0',        # last chat message delivered to the agent
+        'hosted': 'INTEGER NOT NULL DEFAULT 0',             # 1: run by the backend (agent_runner.py)
+        'agent_run': 'TEXT',                                # hosted agents: the job in progress (JSON)
     })
+    # Hosted agents: the conversation with the model, one row per message, with reasoning and token use
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS session_agent_turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_code TEXT NOT NULL,
+            participant TEXT NOT NULL,
+            instruction_id INTEGER NOT NULL,
+            turn INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            reasoning TEXT,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            created_at TIMESTAMP NOT NULL
+        )
+    ''')
+    cur.execute('CREATE INDEX IF NOT EXISTS idx_session_agent_turns ON session_agent_turns (session_code, participant, id)')
 
     cur.execute('CREATE INDEX IF NOT EXISTS idx_session_words_code ON session_words (session_code, id)')
     cur.execute('CREATE INDEX IF NOT EXISTS idx_session_messages_code ON session_messages (session_code, id)')
@@ -187,6 +206,15 @@ def _validate_name(value, what: str) -> str:
     return value
 
 
+def _distinct_words(words) -> list:
+    distinct = {}
+    for word in words or []:
+        word = (word or '').strip()
+        if word:
+            distinct.setdefault(_key(word), word)
+    return list(distinct.values())
+
+
 def create_session(conn, code: str, collab_mode: str = 'none', goal_words=None, shared_canvas: bool = False) -> dict:
     code = _validate_name(code, 'session code')
     if collab_mode not in COLLAB_MODES:
@@ -194,11 +222,7 @@ def create_session(conn, code: str, collab_mode: str = 'none', goal_words=None, 
     if shared_canvas and collab_mode == 'none':
         # with separate inventories, players would see cards they are not allowed to combine
         raise SessionError('A shared canvas needs a shared word pool (shared_pool or shared_pool_chat)')
-    goals = []
-    for word in goal_words or []:
-        word = (word or '').strip()
-        if word and _key(word) not in {_key(g) for g in goals}:
-            goals.append(word)
+    goals = _distinct_words(goal_words)
     if conn.execute('SELECT 1 FROM sessions WHERE code = ?', (code,)).fetchone():
         raise SessionError(f"Session '{code}' already exists", 409)
     conn.execute(
@@ -224,6 +248,16 @@ def get_session(conn, code: str) -> dict:
     }
 
 
+def set_goal_words(conn, code: str, goal_words) -> dict:
+    """Replace the goal words of a session. Players see the change within a couple of seconds."""
+    get_session(conn, code)
+    goals = _distinct_words(goal_words)
+    conn.execute('UPDATE sessions SET goal_words = ? WHERE code = ?', (json.dumps(goals), code))
+    log_event(conn, code, 'researcher', 'goal_words_changed', {'goalWords': goals})
+    conn.commit()
+    return get_session(conn, code)
+
+
 def list_sessions(conn) -> list:
     codes = [row[0] for row in conn.execute('SELECT code FROM sessions ORDER BY created_at').fetchall()]
     return [get_session(conn, code) for code in codes]
@@ -241,14 +275,14 @@ def list_members(conn, code: str) -> list:
     """Everyone in the session. Agents also carry {state, goal, goalBy, goalActive}."""
     rows = conn.execute(
         'SELECT participant, actor_type, instruction, instruction_id, instruction_by, instruction_finished, '
-        'agent_state, last_seen FROM session_members WHERE session_code = ? ORDER BY joined_at',
+        'agent_state, last_seen, hosted FROM session_members WHERE session_code = ? ORDER BY joined_at',
         (code,)
     ).fetchall()
     members = []
     for r in rows:
         member = {'participant': r[0], 'actorType': r[1]}
         if r[1] == 'agent':
-            online = r[7] is not None and time.time() - r[7] < AGENT_OFFLINE_AFTER_S
+            online = r[8] or (r[7] is not None and time.time() - r[7] < AGENT_OFFLINE_AFTER_S)
             member['agent'] = {
                 'state': (r[6] or 'idle') if online else 'offline',
                 'goal': r[2] or None,
@@ -285,17 +319,22 @@ def join_session(conn, code: str, participant: str) -> dict:
     return {'session': session, 'member': member}
 
 
-def add_agent(conn, code: str, participant: str) -> str:
-    """Add an agent to a session and return its API token. The token is shown once; only its hash is stored."""
-    get_session(conn, code)
+def add_agent(conn, code: str, participant: str, hosted: bool = False):
+    """
+    Add an agent to a session. A hosted agent is run by the backend and needs nothing else. For an
+    outside agent, returns its API token; the token is shown once, only its hash is stored.
+    """
+    session = get_session(conn, code)
+    if hosted and not is_shared(session):
+        raise SessionError('Built-in agents take their goals from players, which needs a shared word pool')
     participant = _validate_name(participant, 'agent name')
     if get_member(conn, code, participant):
         raise SessionError(f"'{participant}' is already a member of session '{code}'", 409)
-    token = 'cat_' + secrets.token_urlsafe(32)
+    token = None if hosted else 'cat_' + secrets.token_urlsafe(32)
     conn.execute(
-        'INSERT INTO session_members (session_code, participant, actor_type, token_hash, joined_at, chat_cursor) '
-        'VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM session_messages WHERE session_code = ?))',
-        (code, participant, 'agent', _hash_token(token), _now(), code)
+        'INSERT INTO session_members (session_code, participant, actor_type, token_hash, joined_at, hosted, chat_cursor) '
+        'VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM session_messages WHERE session_code = ?))',
+        (code, participant, 'agent', _hash_token(token) if token else None, _now(), int(hosted), code)
     )
     log_event(conn, code, participant, 'joined', {'actorType': 'agent'})
     conn.commit()
@@ -544,12 +583,13 @@ def set_instruction(conn, session: dict, member: dict, agent_name, text) -> dict
     return next(m for m in list_members(conn, session['code']) if m['participant'] == agent_name)
 
 
-def sync_agent(conn, session: dict, member: dict, state: str = 'idle', finished=None) -> dict:
+def sync_agent(conn, session: dict, member: dict, state: str = 'idle', finished=None, deliver: bool = True) -> dict:
     """
     The agent runner's heartbeat and inbox. Records what the agent is doing, and returns its
     current instruction and the chat messages from others since the last sync. Each message is
     delivered once; list_messages still returns the whole history.
-    `finished` is the id of an instruction the agent has stopped working on.
+    `finished` is the id of an instruction the agent has stopped working on. With deliver=False,
+    waiting messages stay in the inbox.
     """
     if state not in AGENT_STATES:
         raise SessionError(f"state must be one of {', '.join(AGENT_STATES)}")
@@ -564,7 +604,7 @@ def sync_agent(conn, session: dict, member: dict, state: str = 'idle', finished=
     if finished is not None and done < finished <= instruction_id:
         done = finished
         log_event(conn, code, name, 'agent_goal_finished', {'instructionId': finished})
-    messages = [] if state == 'offline' else list_messages(conn, session, cursor)
+    messages = [] if state == 'offline' or not deliver else list_messages(conn, session, cursor)
     if messages:
         cursor = messages[-1]['id']
     conn.execute(
@@ -662,11 +702,12 @@ def load_human(get_db, code: str, participant):
     return session, member
 
 
-def register_session_routes(app, get_db, craft, agent_combines_per_minute: int = 120):
+def register_session_routes(app, get_db, craft, agent_combines_per_minute: int = 120, runner=None):
     """
     Attach the session and agent routes to the Flask app.
       get_db: returns a new sqlite connection
       craft:  craft(first, second, username=, session_code=, actor_type=) -> {result, emoji, isDiscovery}
+      runner: the AgentRunner for hosted agents, told about new goals and chat messages
     """
     bp = Blueprint('sessions', __name__)
     limiter = RateLimiter(agent_combines_per_minute)
@@ -713,9 +754,12 @@ def register_session_routes(app, get_db, craft, agent_combines_per_minute: int =
         session, member = load_member(code, data.get('participant'))
         conn = get_db()
         try:
-            return jsonify(post_message(conn, session, member, data.get('text')))
+            message = post_message(conn, session, member, data.get('text'))
         finally:
             conn.close()
+        if runner:
+            runner.wake_session(code)
+        return jsonify(message)
 
     @bp.route('/api/session/<code>/agents/<agent_name>/instruction', methods=['POST'])
     def agent_instruction(code, agent_name):
@@ -723,9 +767,14 @@ def register_session_routes(app, get_db, craft, agent_combines_per_minute: int =
         session, member = load_member(code, data.get('participant'))
         conn = get_db()
         try:
-            return jsonify(set_instruction(conn, session, member, agent_name, data.get('text')))
+            agent = set_instruction(conn, session, member, agent_name, data.get('text'))
+            hosted = conn.execute('SELECT hosted FROM session_members WHERE session_code = ? AND participant = ?',
+                                  (code, agent_name)).fetchone()[0]
         finally:
             conn.close()
+        if runner and hosted:
+            runner.wake(code, agent_name)
+        return jsonify(agent)
 
     # ---- agents (token in the Authorization header; the token fixes session and identity)
 

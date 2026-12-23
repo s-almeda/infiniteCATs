@@ -12,7 +12,7 @@ export class GameError extends Error {
 export class GameClient {
   /**
    * @param {string} baseUrl e.g. http://localhost:3000 or https://cats.shmuh.co
-   * @param {string} token   agent token from `python manage_sessions.py add-agent`
+   * @param {string} token   agent token from `python manage_sessions.py add-agent --external`
    * @param {typeof fetch} [fetchImpl]
    */
   constructor(baseUrl, token, fetchImpl = fetch) {

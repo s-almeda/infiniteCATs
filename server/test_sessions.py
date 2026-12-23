@@ -47,6 +47,7 @@ class SessionTestCase(unittest.TestCase):
             conn.close()
             return {'result': result, 'emoji': '✨', 'isDiscovery': True}
 
+        self.fake_craft = fake_craft
         app = Flask(__name__)
         sessions.register_session_routes(app, self.get_db, fake_craft, agent_combines_per_minute=30)
         canvas.register_canvas_routes(app, self.get_db, fake_craft)

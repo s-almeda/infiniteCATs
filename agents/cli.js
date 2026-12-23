@@ -46,7 +46,7 @@ if (values.help) {
 follow (the default) keeps the agent connected: it works on the goals players type next to its
 name in the game, and answers in the team chat if the session has one. Stop it with Ctrl+C.
 
-The token comes from:  python server/manage_sessions.py add-agent <session> <name>
+The token comes from:  python server/manage_sessions.py add-agent <session> <name> --external
 AGENT_TOKEN and GAME_API_URL can be used instead of --token and --url.`)
   process.exit(0)
 }
@@ -54,7 +54,7 @@ AGENT_TOKEN and GAME_API_URL can be used instead of --token and --url.`)
 const token = values.token ?? process.env.AGENT_TOKEN
 const apiKey = process.env.CEREBRAS_API_KEY ?? keyFromServerEnv()
 if (!token) {
-  console.error('Missing --token (or AGENT_TOKEN). Create one with: python server/manage_sessions.py add-agent <session> <name>')
+  console.error('Missing --token (or AGENT_TOKEN). Create one with: python server/manage_sessions.py add-agent <session> <name> --external')
   process.exit(2)
 }
 if (!apiKey) {

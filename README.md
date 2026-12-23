@@ -10,7 +10,7 @@ A web game where you combine elements to create new things, powered by a local L
 - **Backend:** Python Flask + Cerebras API (LLM integration)
 - **Database:** SQLite (caches combinations)
 - **Model:** gpt-oss-120b (via Cerebras Cloud)
-- **Agents:** `agents/`, LLM players that use the agent API (see [agents/README.md](agents/README.md))
+- **Agents:** LLM players that the backend runs itself (`server/agent_runner.py`). Agents can also run elsewhere through the agent API (see [agents/README.md](agents/README.md))
 
 ## Setup
 
@@ -56,7 +56,9 @@ In dev, Vite proxies `/api/*` and `POST /` to the backend on port 3000 (see `fro
 - `server/llm_service.py` - Cerebras API integration, new word generation logic
 - `server/models.py` - Data models (Material, Recipe)
 - `server/sessions.py` - Study sessions: shared word pools, goal words, chat, agent goals, and the agent API
+- `server/agent_runner.py` - The built-in agents: prompts, tools, and the loop that runs them
 - `server/canvas.py` - The shared canvas (2D scratch area) for study sessions
+- `server/session_page.py` - API behind the quick session making page (`/sessions`)
 - `server/manage_sessions.py` - Command-line tool to create sessions and agent tokens
 - `server/global.db` - SQLite database that stores materials and combinations
 
@@ -99,21 +101,14 @@ cd server && venv/bin/python app.py --db dev.db
 cd frontend && nvm use 20 && npm run dev
 ```
 
-**3. Create a session and an agent** (terminal 3). The second command prints the agent's token once, so copy it:
+**3. Create a session with an agent in it.** Either on the quick session making page, http://localhost:5173/sessions (set
+it up as described under [Quick session making page](#quick-session-making-page)), or from the command line (terminal 3):
 ```bash
-cd server && venv/bin/python manage_sessions.py --db dev.db create test1 --collab shared_pool_chat --shared-canvas --goals "Steam,Lava,Volcano"
+cd server && venv/bin/python manage_sessions.py --db dev.db create test1 --collab shared_pool_chat --shared-canvas --goals "Steam,Lava,Volcano" --agents bot1
 ```
-```bash
-cd server && venv/bin/python manage_sessions.py --db dev.db add-agent test1 bot1
-```
+The backend runs the agent, so there is nothing else to start. It makes real Cerebras calls, a few cents per goal.
 
-**4. Connect the agent** (terminal 3). It stays connected and waits for a goal; Ctrl+C stops it.
-This makes real Cerebras calls, a few cents per goal:
-```bash
-cd agents && nvm use 20 && node cli.js --token PASTE_TOKEN_HERE
-```
-
-**5. Play as two people.** Open both links in separate windows, side by side (use the address Vite prints
+**4. Play as two people.** Open both links in separate windows, side by side (use the address Vite prints
 if it is not port 5173):
 - http://localhost:5173/?user=alice&session=test1
 - http://localhost:5173/?user=bob&session=test1
@@ -130,14 +125,31 @@ if it is not port 5173):
 cd server && venv/bin/python manage_sessions.py --db dev.db show test1
 ```
 
-### Creating sessions
+### Quick session making page
+
+`/sessions` on the site (for example https://infinitecat.vercel.app/sessions) is for running sessions without the
+command line:
+- **create a session:** how people play together, goal words, shared canvas, number of AI agents
+- **share it:** copy a join link, for everyone or for one participant ID
+- **change the goal words or add an agent** while a session is running; players see it within seconds
+- **follow along:** who has joined, goals found, and what each agent is doing
+
+It is not linked from the game, and it is off until you set a password. Add this line to `server/.env` on
+the machine that runs the backend, with a password of your own (at least 10 characters), and restart the backend:
+```
+SESSION_PAGE_PWD=...
+```
+Anyone with the password can start agents, which cost money, so share it only with researchers.
+
+### Creating sessions from the command line
 
 On the machine that runs the backend (without `--db`, this uses `global.db`):
 ```bash
 cd server
 python manage_sessions.py create pilot1 --collab shared_pool_chat --goals "Dragon,Volcano"
 python manage_sessions.py create pilot2 --collab shared_pool --shared-canvas
-python manage_sessions.py add-agent pilot1 bot1     # prints the agent's API token once
+python manage_sessions.py create pilot3 --collab shared_pool_chat --agents "bot1,bot2"
+python manage_sessions.py add-agent pilot1 bot1     # add an agent to an existing session
 python manage_sessions.py list
 python manage_sessions.py show pilot1               # members, goal progress, message count
 ```
@@ -157,8 +169,32 @@ at the same moment, the first one gets it. Without this option, everyone has the
 
 **Directing agents:** in the shared-pool modes, any player can type a goal in plain language next to an
 agent's name ("find Pizza", "find lots of pokemon"). Everyone sees the goal, who set it, and whether the
-agent is working, waiting or not connected. This works with or without chat. The agent has to be
-running: see [agents/README.md](agents/README.md).
+agent is working or waiting. This works with or without chat. A new goal replaces the current one, and
+Stop ends it.
+
+### How agents work
+
+An agent is a chain of short LLM requests. Each turn sends its goal and what it has done so far, gets back
+one step (combine two words, write in the chat, ...), carries it out, and that starts the next turn.
+
+- **It starts** when a player sets a goal, or when a person writes in the chat.
+- **It ends** when the agent says it is done, someone presses Stop, or it runs out of turns
+  (`AGENT_MAX_TURNS`, default 30 per goal).
+- **It remembers** its earlier goals and steps in the session, up to a limit on length. Everything is saved
+  in `session_agent_turns`, with the model's reasoning and token use, so an agent also continues where it
+  was after the backend restarts.
+- **It does not repeat pairs** that anyone in the session has already tried.
+- **Messages from other agents** do not start it, so agents cannot keep each other busy.
+
+**Choosing the model:** agents use the game's own model by default. To use another one, set these in
+`server/.env` (any OpenAI-compatible API works):
+```
+AGENT_MODEL=...
+AGENT_LLM_BASE_URL=https://...
+AGENT_LLM_API_KEY=...
+```
+
+The backend has to run as a single process: it keeps track of running agents in memory.
 
 **Goal words** (`--goals`): a list of target words shown above the game. A goal is met once the word is
 in the inventory the player can see, so in shared modes the whole team works on one list.
@@ -178,12 +214,13 @@ combine words they have, and every combination is logged with `sessionCode` and 
 | `GET /api/session/<code>/canvas?participant=&since=` | shared-canvas cards changed since a version (0 = all) |
 | `POST /api/session/<code>/canvas` `{participant, ops}` | add or move cards |
 | `POST /api/session/<code>/canvas/merge` `{participant, target, dropped or word}` | merge onto a card |
+| `GET`/`POST /api/sessions`, `POST /api/sessions/<code>/goals`, `POST /api/sessions/<code>/agents` | the quick session making page, with `Authorization: Bearer <SESSION_PAGE_PWD>` |
 | `POST /api/agent/sync` `{state, finished}` | the agent's heartbeat; returns its current goal and new chat messages |
 | `GET /api/agent/goal`, `GET /api/agent/words`, `POST /api/agent/combine`, `POST /api/agent/random-combos`, `GET`/`POST /api/agent/notes` | the agent API, with `Authorization: Bearer <agent token>` |
 
 Agent combine calls are limited to `AGENT_COMBINES_PER_MINUTE` per agent (default 120).
 
-**Tests:** `cd server && python -m unittest test_sessions` (no LLM or embedding model needed) and
+**Tests:** `cd server && python -m unittest test_sessions test_agent_runner test_session_page` (no LLM or embedding model needed) and
 `cd agents && node --test test/`.
 
 ## Database Schema
@@ -224,7 +261,10 @@ session_words     session_code, participant, name, emoji, created_at   (who made
 session_messages  session_code, participant, actor_type, text, created_at
 session_events    session_code, participant, type, payload (JSON), created_at
                   (types: joined, goal_reached, random_combos, agent_instruction, agent_goal_finished,
+                  agent_run_ended, agent_error, goal_words_changed,
                   canvas_add, canvas_move, canvas_merge)
+session_agent_turns  session_code, participant, instruction_id, turn, message (JSON), reasoning,
+                  prompt_tokens, completion_tokens, created_at   (built-in agents, one row per message)
 session_canvas    session_code, box_id, title, emoji, x, y, version, ...   (cards on the shared canvas)
 ```
 

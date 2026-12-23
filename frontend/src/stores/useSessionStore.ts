@@ -15,7 +15,8 @@ export interface SessionInfo {
 }
 
 export interface AgentStatus {
-    state: 'idle' | 'working' | 'offline'
+    // 'offline': runs outside the backend and is not connected. 'error': its model could not be reached.
+    state: 'idle' | 'working' | 'offline' | 'error'
     // The goal a player gave this agent in plain language, if any
     goal: string | null
     goalBy: string | null
